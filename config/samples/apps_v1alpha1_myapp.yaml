@@ -1,9 +1,12 @@
-apiVersion: apps.my.domain/v1alpha1
+apiVersion: example.stammkneipe.dev/v1alpha1
 kind: MyApp
 metadata:
   labels:
-    app.kubernetes.io/name: my-operator
+    app.kubernetes.io/name: myapp
+    app.kubernetes.io/instance: myapp-sample
+    app.kubernetes.io/part-of: my-operator
     app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/created-by: my-operator
   name: myapp-sample
 spec:
-  # TODO(user): Add fields here
+  name: myapp-config-map

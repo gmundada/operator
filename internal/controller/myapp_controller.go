@@ -18,8 +18,6 @@ package controller
 
 import (
 	"context"
-	"fmt"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -29,7 +27,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	appsv1alpha1 "github.com/gmundada/my-operator/api/v1alpha1"
+	examplev1alpha1 "github.com/gmundada/my-operator/api/v1alpha1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // MyAppReconciler reconciles a MyApp object
@@ -48,83 +48,99 @@ type MyAppReconciler struct {
 // For more details, check Reconcile and its Result here:
 // - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.16.3/pkg/reconcile
 func (r *MyAppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	logger := log.FromContext(ctx)
+    _ = log.FromContext(ctx)
 
-	// Fetch the MyApp instance
-	var myApp appsv1alpha1.MyApp
-	if err := r.Get(ctx, req.NamespacedName, &myApp); err != nil {
-		if apierrors.IsNotFound(err) {
-			// MyApp resource not found, could have been deleted after reconcile request
-			return ctrl.Result{}, nil
-		}
-		// Error reading the object - requeue the request
-		return ctrl.Result{}, err
-	}
+    // Get CRD
+    myApp := &examplev1alpha1.MyApp{}
+    if err := r.Get(ctx, req.NamespacedName, myApp); err != nil {
+        if apierrors.IsNotFound(err) {
+            log.Log.Info("MyApp not found. Ignoring since object must be deleted.")
+            return ctrl.Result{}, nil
+        }
+        log.Log.Error(err, "Failed to get MyApp.")
+    }
 
-	// List all pods owned by this MyApp instance
-	var pods corev1.PodList
-	if err := r.List(ctx, &pods, client.InNamespace(req.Namespace), client.MatchingLabels{"app": myApp.Name}); err != nil {
-		return ctrl.Result{}, err
-	}
+    // Start the Reconciliation
+    conditions := &myApp.Status.Conditions
+    if len(*conditions) == 0 {
+        meta.SetStatusCondition(conditions, metav1.Condition{
+            Type:    "App",
+            Status:  metav1.ConditionUnknown,
+            Reason:  "Initializing",
+            Message: "Starting reconciliation",
+        })
+        log.Log.Info("Condition", "Length", len(myApp.Status.Conditions))
+        if err := r.Status().Update(ctx, myApp); err != nil {
+            log.Log.Error(err, "Failed to update MyApp status")
+            return ctrl.Result{}, err
+        }
+        // Start the next cycle
+        return ctrl.Result{}, nil
+    }
 
-	// Determine the desired number of replicas
-	desiredReplicas := myApp.Spec.Size
-	currentReplicas := int32(len(pods.Items))
+    // Act depending on the Condition. This is just a rough example.
+    currentCondition := (*conditions)[0].Reason
+    switch currentCondition {
+    case "Initializing":
+        // Create a ConfigMap
+        cm := &corev1.ConfigMap{}
+        err := r.Get(ctx, types.NamespacedName{Name: myApp.Name,    Namespace: myApp.Namespace}, cm)
+        if err != nil {
+            if apierrors.IsNotFound(err) {
+                // No ConfigMap exists and we create one
+                cmInstance := &corev1.ConfigMap{
+                    ObjectMeta: metav1.ObjectMeta{
+                        Name:      myApp.Name,
+                        Namespace: myApp.Namespace,
+                    },
+                }
+                if err := r.Create(ctx, cmInstance); err != nil {
+                    log.Log.Error(err, "Failed to create a new  ConfigMap", "Namespace", myApp.Namespace,    "Name",    myApp.Name)
+                    return ctrl.Result{}, err
+                }
+            } else {
+                // Some unknown error occurred
+                log.Log.Error(err, "Failed to get ConfigMap",   "Namespace", myApp.Namespace, "Name", myApp.Name)
+                return ctrl.Result{}, err
+            }
+        }
+        // Update the status
+        log.Log.Info("Config Map created")
+        meta.SetStatusCondition(&myApp.Status.Conditions, metav1.Condition{
+            Type:    "App",
+            Status:  metav1.ConditionTrue,
+            Reason:  "Available",
+            Message: "Config Map created",
+        })
+        if err := r.Status().Update(ctx, myApp); err != nil {
+            log.Log.Error(err, "Failed to update status")
+            return ctrl.Result{}, err
+        }
+    case "Unavailable":
+        // Retry depending on the error
+    case "Available":
+        // Everything is fine
+    default:
+        // Set State if State was unknown
+        meta.SetStatusCondition(conditions, metav1.Condition{
+            Type:    "App",
+            Status:  metav1.ConditionUnknown,
+            Reason:  "Initializing",
+            Message: "Starting reconciliation",
+        })
+        if err := r.Status().Update(ctx, myApp); err != nil {
+            log.Log.Error(err, "Failed to update myApp status")
+            return ctrl.Result{}, err
+        }
+    }
 
-	// Compare the desired and current number of replicas
-	if currentReplicas < desiredReplicas {
-		// Need to scale up
-		for i := currentReplicas; i < desiredReplicas; i++ {
-			newPod := newPodForCR(&myApp)
-			if err := r.Create(ctx, newPod); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-	} else if currentReplicas > desiredReplicas {
-		// Need to scale down
-		for i := currentReplicas; i > desiredReplicas; i-- {
-			pod := pods.Items[i-1]
-			if err := r.Delete(ctx, &pod); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-	}
-
-	// Update the status if necessary
-	if myApp.Status.Replicas != currentReplicas {
-		myApp.Status.Replicas = currentReplicas
-		if err := r.Status().Update(ctx, &myApp); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-
-	logger.Info("Reconciliation completed", "desiredReplicas", desiredReplicas, "currentReplicas", currentReplicas)
-	return ctrl.Result{}, nil
+    return ctrl.Result{}, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *MyAppReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&appsv1alpha1.MyApp{}).
+		For(&examplev1alpha1.MyApp{}).
 		Complete(r)
 }
 
-func newPodForCR(cr *appsv1alpha1.MyApp) *corev1.Pod {
-	labels := map[string]string{
-		"app": cr.Name,
-	}
-	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      fmt.Sprintf("%s-pod-%d", cr.Name, time.Now().UnixNano()),
-			Namespace: cr.Namespace,
-			Labels:    labels,
-		},
-		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{
-				Name:    "myapp-container",
-				Image:   "busybox",
-				Command: []string{"sh", "-c", "while true; do echo hello; sleep 10;done"},
-			}},
-		},
-	}
-}
